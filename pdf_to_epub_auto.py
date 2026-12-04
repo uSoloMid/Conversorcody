@@ -199,4 +199,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if getattr(sys, "frozen", False):
+        # Ejecutado como .exe con doble clic: dejar la ventana abierta al final
+        # para que se pueda leer el resultado o el error.
+        try:
+            main()
+        except SystemExit:
+            pass
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        input("\nPresiona Enter para cerrar...")
+    else:
+        main()

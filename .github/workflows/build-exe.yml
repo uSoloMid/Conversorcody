@@ -1,0 +1,42 @@
+name: Compilar exe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pdf_to_epub*.py"
+      - "requirements.txt"
+      - ".github/workflows/build-exe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Compilar con PyInstaller
+        run: pyinstaller --onefile --name ConvertidorPDFaEPUB pdf_to_epub_auto.py
+
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="v${{ github.run_number }}"
+          gh release create "$tag" dist/ConvertidorPDFaEPUB.exe \
+            --title "Version $tag" \
+            --notes "Compilado automaticamente desde ${{ github.sha }}" \
+            --latest
