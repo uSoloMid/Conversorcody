@@ -6,6 +6,8 @@ on:
     paths:
       - "pdf_to_epub*.py"
       - "requirements.txt"
+      - "validate_conversion.py"
+      - "convert_library.py"
       - ".github/workflows/build-exe.yml"
   workflow_dispatch:
 
@@ -26,6 +28,9 @@ jobs:
         run: |
           pip install -r requirements.txt
           pip install pyinstaller
+
+      - name: Verificar texto, titulos, imagenes e indices
+        run: python validate_conversion.py
 
       - name: Compilar con PyInstaller
         run: pyinstaller --onefile --name ConvertidorPDFaEPUB pdf_to_epub_auto.py

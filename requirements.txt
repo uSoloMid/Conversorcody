@@ -1,4 +1,4 @@
-pymupdf
+pymupdf>=1.26.7,<2
 ebooklib
 pytesseract
 pillow

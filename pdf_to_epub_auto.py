@@ -18,7 +18,9 @@ mismas que en pdf_to_epub_ocr.py.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -49,6 +51,63 @@ from pdf_to_epub_ocr import (
 BROKEN_TEXT_AVG_WORD_LEN = 15.0
 
 
+def text_needs_ocr(text: str) -> bool:
+    words = [word for word in text.split() if any(c.isalpha() for c in word)]
+    return '\ufffd' in text or (len(words) >= 5 and sum(sum(c.isalpha() for c in w) for w in words) / len(words) > BROKEN_TEXT_AVG_WORD_LEN)
+
+
+def find_background_images(doc: fitz.Document) -> set[int]:
+    counts = Counter()
+    for page in doc:
+        counts.update({i['xref'] for i in page.get_image_info(xrefs=True) if i.get('xref')})
+    return {xref for xref, count in counts.items() if count >= 3 and count / max(1, doc.page_count) > .5}
+
+
+def is_index_text(text: str) -> bool:
+    marker = re.search(r'^\s*(?:[íi]ndice|(?:tabla de )?contenidos?)\s*$', text, re.I | re.M)
+    headings = re.findall(DEFAULT_CHAPTER_REGEX, text, re.I | re.M)
+    return bool(marker and (re.search(r'\.{3,}', text) or len(headings) >= 3))
+
+
+def extract_direct_lines(page: fitz.Page, chapter_regex: str = DEFAULT_CHAPTER_REGEX) -> list[str]:
+    rows = []
+    sizes = Counter()
+    for block in page.get_text('dict', sort=True, flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']:
+        if block['type'] != 0:
+            continue
+        for line in block['lines']:
+            spans = [s for s in line['spans'] if s['text'].strip()]
+            if not spans:
+                continue
+            main = max(spans, key=lambda s: len(s['text']))
+            text = PUA_RE.sub('', ''.join(s['text'] for s in line['spans'])).strip()
+            rows.append((text, main['size'], main['font'], line['bbox'], False))
+            sizes[round(main['size'], 1)] += len(text)
+        if rows:
+            rows[-1] = (*rows[-1][:4], True)
+    body_size = sizes.most_common(1)[0][0] if sizes else 12
+    lines = []
+    i = 0
+    while i < len(rows):
+        text, size, font, bbox, end = rows[i]
+        if re.match(chapter_regex, text, re.I) and len(text) <= 200:
+            title = text
+            while i + 1 < len(rows) and size > body_size * 1.15:
+                next_text, next_size, next_font, next_bbox, next_end = rows[i + 1]
+                if abs(next_size - size) > .5 or next_font != font or next_bbox[1] - bbox[3] > size or re.match(chapter_regex, next_text, re.I) or len(title + next_text) > 200:
+                    break
+                title += ' ' + next_text
+                bbox, end = next_bbox, next_end
+                i += 1
+            lines.extend(['', title, ''])
+        else:
+            lines.append(text)
+            if end:
+                lines.append('')
+        i += 1
+    return lines
+
+
 def detect_broken_text_layer(doc: fitz.Document, sample_pages: int = 8) -> bool:
     """Revisa unas pocas paginas con texto real y estima si el PDF tiene el
     bug de palabras pegadas (ver pdf_to_epub_ocr.py)."""
@@ -61,26 +120,53 @@ def detect_broken_text_layer(doc: fitz.Document, sample_pages: int = 8) -> bool:
         if len(words) < 5:
             continue
         checked += 1
-        averages.append(sum(len(w[4]) for w in words) / len(words))
+        lexical = [w[4] for w in words if any(c.isalpha() for c in w[4])]
+        if lexical:
+            averages.append(sum(sum(c.isalpha() for c in w) for w in lexical) / len(lexical))
     if not averages:
         return False
     return (sum(averages) / len(averages)) > BROKEN_TEXT_AVG_WORD_LEN
 
 
-def scan_pages_fast(doc: fitz.Document, verbose: bool = True) -> list[PageRecord]:
+def scan_pages_fast(doc: fitz.Document, verbose: bool = True, dpi: int = DEFAULT_DPI, lang: str = DEFAULT_LANG, chapter_regex: str = DEFAULT_CHAPTER_REGEX) -> list[PageRecord]:
     """Extraccion directa de texto (sin OCR), para PDFs con capa de texto sana."""
     records: list[PageRecord] = []
     total = doc.page_count
+    # Un fondo repetido no convierte todas las paginas de prosa en ilustraciones.
+    backgrounds = find_background_images(doc)
     for i, page in enumerate(doc):
-        if is_illustration_page(page):
+        fitz.TOOLS.mupdf_warnings(reset=True)
+        if is_illustration_page(page, backgrounds):
             img = extract_largest_image_on_page(doc, page)
             records.append(("img", img[0], img[1]) if img is not None else ("text", []))
             if verbose:
                 print(f"  [{i + 1}/{total}] ilustracion")
             continue
 
-        text = PUA_RE.sub("", page.get_text())
-        lines = [line.strip() for line in text.split("\n")]
+        text = page.get_text()
+        warnings = fitz.TOOLS.mupdf_warnings(reset=True)
+        if 'syntax error' in warnings or 'zlib error' in warnings:
+            # Si la capa PDF esta mal formada, conservar lo que se ve en vez
+            # de publicar solo el texto que el parser alcanzo a recuperar.
+            pix = page.get_pixmap(dpi=160, colorspace=fitz.csRGB, alpha=False)
+            records.append(('img', pix.tobytes('jpeg', jpg_quality=90), 'jpg'))
+            print(f'  AVISO: pagina {i + 1} con errores internos del PDF; conservada como imagen. Revisar el original.')
+            continue
+        if is_index_text(text):
+            records.append(('text', ['Contenido: ' + ' '.join(text.split()), '']))
+            continue
+        if text_needs_ocr(text):
+            tess_path = find_tesseract()
+            if not tess_path:
+                raise RuntimeError(f'La pagina {i + 1} necesita OCR. Instala Tesseract con el idioma spa.')
+            import pytesseract
+            from pdf_to_epub_ocr import page_to_pil_image
+            pytesseract.pytesseract.tesseract_cmd = tess_path
+            text = pytesseract.image_to_string(page_to_pil_image(page, dpi), lang=lang)
+            lines = [line.strip() for line in text.split('\n')]
+        else:
+            # Los bloques del PDF aportan separadores que get_text() omite.
+            lines = extract_direct_lines(page, chapter_regex)
         lines = [line for line in lines if not PAGE_NUMBER_RE.match(line)]
         records.append(("text", lines))
         if verbose:
@@ -111,10 +197,11 @@ def convert_one(pdf_path: Path, args, output_path: Path, title: str) -> None:
         records = scan_pages_cached(doc, pdf_path, dpi=args.dpi, lang=args.lang, verbose=not args.quiet)
     else:
         print("  Capa de texto: sana -> extraccion directa (sin OCR)")
-        records = scan_pages_fast(doc, verbose=not args.quiet)
+        records = scan_pages_fast(doc, verbose=not args.quiet, dpi=args.dpi, lang=args.lang, chapter_regex=args.chapter_regex)
 
     blocks = records_to_blocks(records, zone=args.zone, threshold=args.threshold)
-    blocks = normalize_ocr_casing(blocks)
+    if broken:
+        blocks = normalize_ocr_casing(blocks)
     if args.fix_text:
         blocks = apply_manual_fixes(blocks, args.fix_text)
 
@@ -188,6 +275,7 @@ def main():
     if len(pdfs) > 1 and (args.output or args.title):
         print("AVISO: --output/--title se ignoran con varios PDFs a la vez.", file=sys.stderr)
 
+    failed = []
     for pdf_path in pdfs:
         if len(pdfs) == 1:
             output_path = args.output or pdf_path.with_suffix(".epub")
@@ -195,7 +283,14 @@ def main():
         else:
             output_path = pdf_path.with_suffix(".epub")
             title = pdf_path.stem
-        convert_one(pdf_path, args, output_path, title)
+        try:
+            convert_one(pdf_path, args, output_path, title)
+        except Exception as exc:
+            print(f'ERROR: {pdf_path.name}: {exc}', file=sys.stderr)
+            failed.append(pdf_path)
+    if failed:
+        print(f'{len(failed)} conversion(es) fallidas.', file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

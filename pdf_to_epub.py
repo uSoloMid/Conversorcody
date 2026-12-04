@@ -58,21 +58,10 @@ def extract_cover_image(pdf_path: Path) -> tuple[bytes, str] | None:
         if doc.page_count == 0:
             return None
         page = doc[0]
-        images = page.get_images(full=True)
-        if not images:
-            return None
-
-        best = None
-        for img in images:
-            xref = img[0]
-            info = doc.extract_image(xref)
-            area = info["width"] * info["height"]
-            if best is None or area > best[0]:
-                best = (area, info["image"], info["ext"])
-
-        if best is None:
-            return None
-        return best[1], best[2]
+        from pdf_to_epub_ocr import extract_largest_image_on_page, is_illustration_page
+        if is_illustration_page(page):
+            return extract_largest_image_on_page(doc, page)
+        return None
     finally:
         doc.close()
 
@@ -114,7 +103,7 @@ def detect_boilerplate(pages: list[list[str]], zone: int, threshold: float) -> s
     total = len(pages)
     boilerplate = {
         line for line, count in counter.items()
-        if count / total >= threshold and len(line) > 2
+        if count >= 3 and count / max(1, total) >= threshold and len(line) > 2
     }
     return boilerplate
 

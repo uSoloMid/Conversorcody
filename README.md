@@ -25,6 +25,44 @@ Si el PDF no lo necesita, no hace falta instalar nada.
 
 ## Usar el código fuente (Python)
 
+Para revisar todas las páginas de una carpeta y sus subcarpetas sin modificar
+los PDF originales:
+
+```bash
+python audit_pdfs.py "I:\Mi unidad\JUAN ARCHIVOS"
+```
+
+El informe se guarda en `output/audit/revision.md` y el detalle por página en
+`output/audit/audit.json`. Las alertas señalan páginas que requieren revisión;
+no sustituyen una lectura visual del libro completo.
+
+El convertidor automático conserva las páginas ilustradas o mixtas como JPEG
+de la página completa, para mantener imágenes, leyendas y transparencias.
+En esas páginas el texto queda dentro de la imagen y no se puede redistribuir.
+Las páginas de prosa mantienen texto adaptable y separadores de párrafo.
+
+Para convertir toda la carpeta a una salida separada (sin escribir en Drive):
+
+```bash
+python convert_library.py "I:\Mi unidad\JUAN ARCHIVOS"
+python validate_conversion.py
+```
+
+Los EPUB, registros de revisión y `results.json` quedan en `output/library`.
+Un error en un libro no interrumpe los restantes. Revisa los avisos de los
+registros antes de considerar terminada la revisión editorial.
+
+Para dejar copias verificadas junto a cada PDF, después de terminar el lote:
+
+```bash
+python publish_library.py "I:\Mi unidad\JUAN ARCHIVOS"
+```
+
+La publicación conserva los EPUB que ya existían y no pertenecen a este
+proceso. El registro queda en `output/library/published-results.json`.
+Los fondos repetidos de las páginas de prosa se omiten para conservar texto
+adaptable. Las páginas ilustradas conservan su composición completa.
+
 [Descargar el código en ZIP](https://github.com/uSoloMid/Conversorcody/archive/refs/heads/main.zip)
 
 ```bash

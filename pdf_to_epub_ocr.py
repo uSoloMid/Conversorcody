@@ -42,7 +42,7 @@ from pdf_to_epub import (
     verify_epub,
 )
 
-DEFAULT_CHAPTER_REGEX = r"^(Cap[ií]+tulo\s*\d+|Pr[oó]logo|Ep[ií]logo)\b"
+DEFAULT_CHAPTER_REGEX = r"^(Cap[ií]+tulo\s*(?:Issei\s*\.?\s*)?\d+|Episodio\s*\d+|Interludio\s*\d+|Life[.\s]*-?\d+|Pr[oó]logo|Ep[ií]logo)\b"
 DEFAULT_DPI = 200
 DEFAULT_LANG = "spa"
 ILLUSTRATION_MAX_WORDS = 5  # <5 palabras de texto + tiene imagen => pagina de solo-ilustracion
@@ -65,20 +65,10 @@ def find_tesseract() -> str | None:
 
 
 def extract_largest_image_on_page(doc: fitz.Document, page: fitz.Page) -> tuple[bytes, str] | None:
-    """Extrae la imagen mas grande (por area) embebida en una pagina."""
-    images = page.get_images(full=True)
-    if not images:
+    """Conserva la composicion visible, incluidas mascaras, rotacion y texto."""
+    if not page.get_image_info():
         return None
-    best = None
-    for img in images:
-        xref = img[0]
-        info = doc.extract_image(xref)
-        area = info["width"] * info["height"]
-        if best is None or area > best[0]:
-            best = (area, info["image"], info["ext"])
-    if best is None:
-        return None
-    return best[1], best[2]
+    return page.get_pixmap(dpi=160, colorspace=fitz.csRGB, alpha=False).tobytes('jpeg', jpg_quality=90), 'jpg'
 
 
 def page_to_pil_image(page: fitz.Page, dpi: int) -> Image.Image:
@@ -86,10 +76,14 @@ def page_to_pil_image(page: fitz.Page, dpi: int) -> Image.Image:
     return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
 
-def is_illustration_page(page: fitz.Page) -> bool:
+def is_illustration_page(page: fitz.Page, ignored_xrefs: set[int] | None = None) -> bool:
     text = page.get_text().strip()
-    images = page.get_images(full=True)
-    return bool(images) and len(text.split()) < ILLUSTRATION_MAX_WORDS
+    images = page.get_image_info(xrefs=bool(ignored_xrefs))
+    if ignored_xrefs and len(text.split()) >= ILLUSTRATION_MAX_WORDS:
+        images = [i for i in images if i.get('xref') not in ignored_xrefs]
+    coverage = sum((fitz.Rect(i['bbox']) & page.rect).get_area() for i in images) / page.rect.get_area()
+    # Las paginas mixtas se conservan completas: no perder dibujos ni leyendas.
+    return bool(images) and (len(text.split()) < ILLUSTRATION_MAX_WORDS or coverage > .12)
 
 
 PageRecord = tuple  # ("img", bytes, ext) | ("text", list[str])
@@ -110,13 +104,13 @@ def scan_pages_cached(doc: fitz.Document, pdf_path: Path, dpi: int, lang: str, v
     if cache_file.exists():
         with open(cache_file, "rb") as f:
             cached = pickle.load(f)
-        if cached.get("pdf_mtime") == pdf_mtime:
+        if cached.get("pdf_mtime") == pdf_mtime and cached.get("version") == 3:
             print(f"  Usando OCR en cache: {cache_file.name}")
             return cached["records"]
 
     records = scan_pages(doc, dpi=dpi, lang=lang, verbose=verbose)
     with open(cache_file, "wb") as f:
-        pickle.dump({"pdf_mtime": pdf_mtime, "records": records}, f)
+        pickle.dump({"pdf_mtime": pdf_mtime, "version": 3, "records": records}, f)
     return records
 
 
@@ -295,7 +289,7 @@ def split_chapters_blocks(blocks: list[Block], chapter_regex: str) -> tuple[list
     current_blocks: list[Block] = []
 
     for block in blocks:
-        if block[0] == "p" and pattern.match(block[1]):
+        if block[0] == "p" and len(block[1]) <= 200 and pattern.match(block[1]) and not re.search(r'\.{3,}', block[1]):
             if current_title is not None:
                 chapters.append((current_title, current_blocks))
             current_title = block[1]
@@ -309,6 +303,20 @@ def split_chapters_blocks(blocks: list[Block], chapter_regex: str) -> tuple[list
 
     if current_title is not None:
         chapters.append((current_title, current_blocks))
+
+    # Un indice sin puntos guia puede contener los mismos encabezados que
+    # los capitulos reales. Conservarlo como texto inicial, sin capitulos falsos.
+    def key(title):
+        match = pattern.match(title)
+        return re.sub(r'\W+', '', match.group(0)).casefold() if match else title.casefold()
+
+    while chapters:
+        title, content = chapters[0]
+        words = sum(len(b[1].split()) for b in content if b[0] == 'p')
+        if words >= 1000 or not any(key(title) == key(t) for t, _ in chapters[1:]):
+            break
+        intro_blocks.extend([('p', title), *content])
+        chapters.pop(0)
 
     return intro_blocks, chapters
 
@@ -382,7 +390,7 @@ def build_epub_mixed(
 
     if intro_blocks:
         html, img_items = render_blocks_html(intro_blocks, book, "intro")
-        intro_chapter = epub.EpubHtml(title="Ilustraciones", file_name="intro.xhtml", lang=language)
+        intro_chapter = epub.EpubHtml(title="Inicio" if chapters else "Contenido", file_name="intro.xhtml", lang=language)
         intro_chapter.content = f"<h1>{escape(title)}</h1>\n{html}"
         intro_chapter.add_link(href="style.css", rel="stylesheet", type="text/css")
         for item in img_items:
